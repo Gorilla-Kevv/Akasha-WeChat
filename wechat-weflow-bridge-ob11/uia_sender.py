@@ -45,6 +45,7 @@ class UiaSender(BaseSender):
     """
 
     WECHAT_TITLES = ["微信", "WeChat"]
+    MAX_SEND_ATTEMPTS = 3  # 发送失败最多重试次数（每次重新切第一个结果）
 
     def __init__(self, search_enabled: bool = True):
         self._lock = threading.Lock()
@@ -52,7 +53,8 @@ class UiaSender(BaseSender):
         self._ready = False
 
         # 微信窗口
-        self._window = None
+        self._window = None   # UIA 元素（仅用于定位/日志）
+        self._hwnd = None     # Win32 窗口句柄（发送路径使用，线程安全）
 
         # 最近联系人缓存（相同目标跳过搜索，快速发送）
         self._last_contact = ""
@@ -76,61 +78,107 @@ class UiaSender(BaseSender):
 
         log.info("正在搜索微信窗口...")
         self._find_window()
-        if self._window:
-            log.info(f"微信窗口: '{self._window.Name}' ClassName={self._window.ClassName}")
+        if self._hwnd:
+            try:
+                name = self._window.Name if self._window else ""
+                cls = self._window.ClassName if self._window else ""
+                log.info(f"微信窗口: '{name}' ClassName={cls} (hwnd=0x{self._hwnd:X})")
+            except Exception as e:
+                log.info(f"微信窗口句柄: 0x{self._hwnd:X} (读取窗口信息失败: {e})")
             self._ready = True
 
     def _find_window(self):
-        """按标题搜索微信窗口"""
+        """定位微信窗口（优先 Win32 按类名直取，兜底按标题遍历，均容错 COM 异常）。"""
         auto = self._auto
-        root = auto.GetRootControl()
-        for w in root.GetChildren():
-            if w.ClassName in ("Chrome_WidgetWin_1", "CabinetWClass"):
+
+        # 1) 优先：Win32 按已知窗口类名直接拿句柄，避免遍历 UIA 顶层窗口树
+        try:
+            import ctypes
+            for cls in ("Qt51514QWindowIcon", "WeChatMainWndForPC"):
+                hwnd = ctypes.windll.user32.FindWindowW(cls, None)
+                if not hwnd:
+                    continue
+                self._hwnd = hwnd
+                try:
+                    win = auto.ControlFromHandle(hwnd)
+                    if win:
+                        self._window = win
+                except Exception as e:
+                    log.warning(f"ControlFromHandle 失败 ({cls}): {e}")
+                return
+        except Exception:
+            pass
+
+        # 2) 兜底：按标题遍历顶层窗口（某些窗口属性访问会抛 COMError，逐窗口容错跳过）
+        try:
+            root = auto.GetRootControl()
+            children = root.GetChildren()
+        except Exception as e:
+            log.warning(f"枚举顶层窗口失败: {e}")
+            children = []
+        for w in children:
+            try:
+                if w.ClassName in ("Chrome_WidgetWin_1", "CabinetWClass"):
+                    continue
+                name = w.Name
+            except Exception:
                 continue
             for kw in self.WECHAT_TITLES:
-                if kw in w.Name:
+                if kw in name:
                     self._window = w
+                    try:
+                        self._hwnd = w.NativeWindowHandle
+                    except Exception:
+                        self._hwnd = None
                     return
 
+    def _get_hwnd(self):
+        """取微信主窗口句柄（Win32 FindWindowW，线程安全，不碰 UIA COM 元素）。"""
+        try:
+            import ctypes
+            for cls in ("Qt51514QWindowIcon", "WeChatMainWndForPC"):
+                hwnd = ctypes.windll.user32.FindWindowW(cls, None)
+                if hwnd:
+                    return hwnd
+        except Exception:
+            pass
+        return self._hwnd
+
     def _ensure_window(self) -> bool:
-        """确保窗口可用"""
+        """确保窗口可用（Win32 IsWindow 检查，避免 UIA COM 元素跨线程崩溃）。"""
         if not self._ready:
             return False
-        if self._window and self._window.Exists(0.2):
-            return True
+        try:
+            import ctypes
+            hwnd = self._get_hwnd()
+            if hwnd and ctypes.windll.user32.IsWindow(hwnd):
+                self._hwnd = hwnd
+                return True
+        except Exception:
+            pass
         self._find_window()
-        if not self._window:
+        if not self._hwnd:
             log.warning("微信窗口未找到")
             self._ready = False
             return False
         return True
 
     def _activate(self):
-        """激活微信窗口到前台"""
-        try:
-            self._window.SetActive()
-            time.sleep(0.3)
-        except Exception:
-            try:
-                self._window.SwitchToThisWindow()
-                time.sleep(0.3)
-            except Exception:
-                pass
-        # AttachThreadInput 绕过 Windows 后台窗口激活限制
+        """激活微信窗口到前台（Win32，绕过后台窗口激活限制）。"""
         try:
             import ctypes
-            hwnd = ctypes.windll.user32.FindWindowW('Qt51514QWindowIcon', None)
-            if not hwnd:
-                hwnd = ctypes.windll.user32.FindWindowW('WeChatMainWndForPC', None)
+            hwnd = self._get_hwnd() or self._hwnd
             if hwnd:
                 WE_CHAT_TID = ctypes.windll.user32.GetWindowThreadProcessId(hwnd, None)
                 CURRENT_TID = ctypes.windll.kernel32.GetCurrentThreadId()
                 ctypes.windll.user32.AttachThreadInput(CURRENT_TID, WE_CHAT_TID, True)
+                ctypes.windll.user32.ShowWindow(hwnd, 9)  # SW_RESTORE（若最小化）
                 ctypes.windll.user32.SetForegroundWindow(hwnd)
                 ctypes.windll.user32.BringWindowToTop(hwnd)
                 ctypes.windll.user32.AttachThreadInput(CURRENT_TID, WE_CHAT_TID, False)
         except Exception:
             pass
+        time.sleep(0.3)
 
     # ================================================================
     # 联系人切换
@@ -138,9 +186,9 @@ class UiaSender(BaseSender):
 
     def _switch_contact(self, contact: str) -> bool:
         """
-        切换到指定联系人/群聊的聊天窗口。
+        切换到指定联系人/群聊的聊天窗口（选第一个搜索结果）。
 
-        纯键盘：Ctrl+F → 粘贴联系人名 → Enter
+        纯键盘：Ctrl+F → 粘贴联系人名 → Down → Enter
         """
         if not self._ensure_window():
             return False
@@ -171,7 +219,7 @@ class UiaSender(BaseSender):
 
             # Ctrl+F 打开搜索
             auto.SendKeys('{Ctrl}f')
-            time.sleep(0.5)
+            time.sleep(0.6)
 
             # Ctrl+A 全选 → 清空已有内容
             auto.SendKeys('{Ctrl}a')
@@ -182,9 +230,11 @@ class UiaSender(BaseSender):
             pyperclip.copy(contact)
             time.sleep(0.1)
             auto.SendKeys('{Ctrl}v')
-            time.sleep(0.3)
+            # 等本地「联系人」结果先加载出来
+            time.sleep(0.9)
 
-            # Enter 选中第一个结果
+            # 直接 Enter 选中第一个结果（本地联系人优先）。
+            # 之前加 Down 反而跳到了第二个结果，故去掉 Down
             auto.SendKeys('{Enter}')
             time.sleep(0.8)
 
@@ -219,13 +269,13 @@ class UiaSender(BaseSender):
             self._activate()
             auto = self._auto
 
-            # 切换到联系人
-            if self.search_enabled and contact:
-                if contact != self._last_contact:
-                    self._switch_contact(contact)
-                    self._last_contact = contact
-
             try:
+                # 切换到联系人
+                if self.search_enabled and contact:
+                    if contact != self._last_contact:
+                        self._switch_contact(contact)
+                        self._last_contact = contact
+
                 import pyperclip
 
                 # 模拟真人随机延时
@@ -244,6 +294,7 @@ class UiaSender(BaseSender):
 
                 # Enter 发送
                 auto.SendKeys('{Enter}')
+                time.sleep(0.5)
 
                 log.info(f"[UIA✓] {contact}: {text[:50]}...")
                 return True
@@ -292,6 +343,7 @@ class UiaSender(BaseSender):
 
                 # Enter 发送
                 auto.SendKeys('{Enter}')
+                time.sleep(0.5)
 
                 log.info(f"[UIA✓] 图片 → {contact}: {os.path.basename(image_path)}")
                 return True

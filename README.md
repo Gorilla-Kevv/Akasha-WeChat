@@ -56,12 +56,48 @@ pip install -r requirements.txt
 
 ### 4. 启动桥接
 
+Windows 下推荐**双击 `start.bat`**（会自动定位 Python、检查版本、补全 `config.json`、安装依赖、运行启动预检）。
+
+或手动：
+
 ```bash
 python main.py
 ```
 
 Web 控制面板：**http://127.0.0.1:8766**
 - 打开web控制面板 → 点「基础设置」→ 填写配置 → 保存配置 → 重启生效
+
+## 消息来源切换（WeFlow / CipherTalk）
+
+桥接器收消息有三种来源，按实时性排序：
+
+### ① CipherTalk SSE（推荐，实时）
+
+给 CipherTalk 打上 WeFlow 兼容 SSE 适配后（见 CipherTalk 仓库 `electron/services/weflowCompat.ts`），它会在 `127.0.0.1:5031` 提供 WeFlow 同款接口。桥接器走 **weflow** 模式即可实时收消息：
+
+```jsonc
+{
+  "source": "weflow",
+  "weflow_base_url": "http://127.0.0.1:5031",
+  "access_token": "akasha"   // 任意非空；若 CipherTalk 侧设了 weflowCompatToken 则填一致的
+}
+```
+
+> CipherTalk 侧默认端口 5031、无鉴权；可用环境变量 `CIPHERTALK_WEFLOW_PORT` / `CIPHERTALK_WEFLOW_TOKEN` 或 config 键 `weflowCompatPort` / `weflowCompatToken` 覆盖。
+
+### ② CipherTalk MCP 轮询（兜底，非实时）
+
+若不想改/重建 CipherTalk，可继续用 MCP 轮询（延迟约 15～60s，大群更慢）：
+
+1. 安装并运行 [CipherTalk](https://github.com/ILoveBingLu/CipherTalk)，其内部 MCP 代理默认监听 `http://127.0.0.1:5032`。
+2. 在 `config.json` 里把 `source` 改为 `"ciphertalk"`，并按需填 `ciphertalk_mcp_url` / `ciphertalk_mcp_token` / `ciphertalk_poll_interval`。
+
+> CipherTalk 轮询模式下：`weflow_base_url` / `access_token` 不再需要；收消息改为轮询（非实时）；图片直接使用 CipherTalk 提供的本地路径。
+
+### ③ 原始 WeFlow
+
+WeFlow 作者已删库，仅在仍可获取到 WeFlow 且能拿到 `access_token` 时使用：`source` 默认 `"weflow"` + `weflow_base_url` + `access_token`。
+
 ## 配置项说明
 
 所有配置可在 Web 面板「基础设置」中在线编辑。
@@ -70,6 +106,10 @@ Web 控制面板：**http://127.0.0.1:8766**
 |------|------|
 | `weflow_base_url` | WeFlow API 地址，默认 `http://127.0.0.1:5031` |
 | `access_token` | WeFlow Access Token |
+| `source` | 消息来源：`"weflow"`（默认）或 `"ciphertalk"` |
+| `ciphertalk_mcp_url` | CipherTalk MCP 代理地址，默认 `http://127.0.0.1:5032` |
+| `ciphertalk_mcp_token` | CipherTalk MCP 代理 token（默认空 = 无鉴权） |
+| `ciphertalk_poll_interval` | CipherTalk 轮询间隔秒数，默认 3 |
 | `bot_nicknames` | 机器人微信昵称列表，群聊 @ 检测用 |
 | `bot_wxid` | 机器人自己的 wxid（可选，防自回复） |
 | `send_method` | 选`"uia"`（UIA 自动化）就好 |

@@ -43,6 +43,15 @@ IMAGE_CAPTION_PROMPT = config.get("image_caption_prompt", "请用中文简短描
 OLLAMA_BASE_URL = config.get("ollama_base_url", "http://127.0.0.1:61000")
 OLLAMA_TIMEOUT = config.get("ollama_timeout", 60)
 
+# ============ 消息来源 ============
+# "weflow"（默认）使用 WeFlow SSE 推送；"ciphertalk" 使用 CipherTalk MCP 轮询。
+SOURCE = config.get("source", "weflow")
+
+# CipherTalk MCP 代理（仅 source=ciphertalk 时使用）
+CIPHERTALK_MCP_URL = config.get("ciphertalk_mcp_url", "http://127.0.0.1:5032")
+CIPHERTALK_MCP_TOKEN = config.get("ciphertalk_mcp_token", "")
+CIPHERTALK_POLL_INTERVAL = config.get("ciphertalk_poll_interval", 3)
+
 # ============ 日志 ============
 
 logging.basicConfig(

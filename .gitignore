@@ -1,0 +1,8 @@
+# 本地配置（含 token / wxid，勿提交）
+config.json
+
+# 运行产物
+bridge.log
+bridge.pid
+__pycache__/
+*.pyc

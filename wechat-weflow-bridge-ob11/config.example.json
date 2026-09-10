@@ -1,7 +1,11 @@
 {
     "_comment": "微信 ↔ AstrBot 桥接 - OneBot v11 版配置示例",
+    "source": "weflow",
     "weflow_base_url": "http://127.0.0.1:5031",
     "access_token": "你的WeFlow_Access_Token",
+    "ciphertalk_mcp_url": "http://127.0.0.1:5032",
+    "ciphertalk_mcp_token": "",
+    "ciphertalk_poll_interval": 3,
     "astrbot_attachments": "/path/to/astrbot/attachments",
     "bot_nicknames": [
         "机器人微信昵称"

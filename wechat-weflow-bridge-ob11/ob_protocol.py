@@ -12,6 +12,7 @@ import asyncio
 import base64
 import json
 import os
+import re
 import tempfile
 import time
 import logging
@@ -22,6 +23,33 @@ import state
 import config
 
 log = logging.getLogger("ob11-bridge")
+
+
+def strip_reasoning(text: str) -> str:
+    """剥掉模型泄漏的结构化内容：<think>、tool_call、begin_of_box 等标记。
+
+    AstrBot 侧对部分模型的 reasoning / 工具调用未正确剥离时会带出这些标记，
+    这里兜底过滤，避免把模型的思考过程、工具调用当回复发给微信。
+    """
+    if not text:
+        return text
+    # 1) <think>...</think> 及 </think> 之前的思考内容
+    text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
+    idx = text.find("</think>")
+    if idx != -1:
+        text = text[idx + len("</think>"):]
+    text = text.replace("<think>", "")
+    # 2) tool_code: ... </tool_call> 整块工具调用（无 </tool_call> 则到结尾）
+    text = re.sub(r"tool_code:.*?(</tool_call>|$)", "", text, flags=re.DOTALL)
+    # 3) <|begin_of_box|> ... <|end_of_box|> 整块（无 end 则到结尾）
+    text = re.sub(r"<\|begin_of_box\|>.*?(<\|end_of_box\|>|$)", "", text, flags=re.DOTALL)
+    # 4) 残留的各种结构化标记
+    for marker in (
+        "<|begin_of_box|>", "<|end_of_box|>", "</tool_call>", "tool_code:",
+        "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>",
+    ):
+        text = text.replace(marker, "")
+    return text.strip()
 
 
 async def _handle_ob_api(data: dict):
@@ -68,6 +96,7 @@ async def _handle_ob_api(data: dict):
 
             if seg_type == "text":
                 text = seg_data.get("text", "")
+                text = strip_reasoning(text)
                 if text:
                     await asyncio.to_thread(state.sender_instance.send_text, contact, text)
                     log.info(f"[OB11] 文字已发送至 {contact}: {text[:50]}")

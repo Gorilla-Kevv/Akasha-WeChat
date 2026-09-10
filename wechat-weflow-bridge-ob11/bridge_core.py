@@ -178,8 +178,7 @@ class WeFlowBridge:
                         # 异步下载并描述图片，完成后注入 buffer
                         threading.Thread(
                             target=self._inject_cached_image,
-                            args=(cached["data"].get("sessionId", session_id_data),
-                                  buffer_key, version),
+                            args=(cached["data"], buffer_key, version),
                             daemon=True,
                         ).start()
 
@@ -275,6 +274,56 @@ class WeFlowBridge:
             if sender_id in self.pending_buffers:
                 self.pending_buffers[sender_id]["processing"] = False
 
+    def _handle_incoming(self, data):
+        """统一入口：过滤旧消息 / 去重 / 忽略 / 加入缓冲。"""
+        msg_time = data.get("timestamp", 0)
+        if msg_time < self.start_timestamp:
+            return
+        raw_id = str(data.get("rawid", ""))
+        if raw_id in self.processed_ids:
+            return
+        self.processed_ids.add(raw_id)
+        if self.should_ignore(data):
+            return
+
+        if data.get("sessionType", "") == "group" or "@chatroom" in data.get("sessionId", ""):
+            content = data.get("content", "")
+            log.info(f"📩 群消息 [{data.get('sourceName','')}]: {content[:60]}")
+            if state.group_reply_mode == "mention":
+                mentioned = any(f"@{n}" in content for n in config.BOT_NICKNAMES)
+                log.info(f"   @={mentioned}")
+        else:
+            log.info(f"📩 收到: {data.get('sourceName','')} → {data.get('content','')[:50]}")
+        self.add_to_buffer(data)
+
+    def listen_ciphertalk(self):
+        """CipherTalk MCP 轮询：替代 WeFlow SSE 的实时推送。"""
+        from ciphertalk_source import CipherTalkSource
+        source = CipherTalkSource()
+        log.info(f"连接 CipherTalk MCP: {source.base_url}")
+
+        try:
+            if not source.health_check():
+                log.error("❌ 无法连接 CipherTalk MCP（请确认密语已运行且 MCP 代理已开启）")
+                state.running = False
+                return
+            log.info("✅ CipherTalk MCP 正常")
+        except Exception as e:
+            log.error(f"❌ CipherTalk MCP 健康检查失败: {e}")
+            state.running = False
+            return
+
+        while state.running:
+            try:
+                for data in source.poll_once():
+                    self._handle_incoming(data)
+            except Exception as e:
+                log.error(f"CipherTalk 轮询异常: {e}")
+            for _ in range(config.CIPHERTALK_POLL_INTERVAL):
+                if not state.running:
+                    break
+                time.sleep(1)
+
     def listen_sse(self):
         """连接 WeFlow SSE 推送。"""
         sse_url = f"{config.WE_FLOW_BASE_URL}/api/v1/push/messages?access_token={config.ACCESS_TOKEN}"
@@ -299,23 +348,7 @@ class WeFlowBridge:
                         continue
                     try:
                         data = json.loads(data_str)
-                        msg_time = data.get("timestamp", 0)
-                        if msg_time < self.start_timestamp:
-                            continue
-                        raw_id = data.get("rawid", "")
-                        if raw_id in self.processed_ids:
-                            continue
-                        self.processed_ids.add(raw_id)
-                        if not self.should_ignore(data):
-                            if data.get("sessionType", "") == "group" or "@chatroom" in data.get("sessionId", ""):
-                                content = data.get("content", "")
-                                log.info(f"📩 群消息 [{data.get('sourceName','')}]: {content[:60]}")
-                                if state.group_reply_mode == "mention":
-                                    mentioned = any(f"@{n}" in content for n in config.BOT_NICKNAMES)
-                                    log.info(f"   @={mentioned}")
-                            else:
-                                log.info(f"📩 收到: {data.get('sourceName','')} → {data.get('content','')[:50]}")
-                            self.add_to_buffer(data)
+                        self._handle_incoming(data)
                     except json.JSONDecodeError:
                         pass
 
@@ -398,8 +431,8 @@ class WeFlowBridge:
         self._pending_image[talker_id] = {"caption": None, "event": img_event}
 
         try:
-            # 取图 + ollama 描述
-            image_path = self._fetch_wechat_image(session_id)
+            # 取图 + ollama 描述（CipherTalk 直接给本地路径；WeFlow 走 REST 下载）
+            image_path = data.get("media_local_path") or self._fetch_wechat_image(session_id)
             caption = None
             if image_path:
                 caption = caption_image_via_ollama(image_path)
@@ -489,9 +522,9 @@ class WeFlowBridge:
         talker_id = data.get("talkerId", "") or data.get("sessionId", "")
         is_group = bool(group_name) or "@chatroom" in session_id
 
-        # 尝试下载图片描述
+        # 尝试下载图片描述（CipherTalk 直接给本地路径；WeFlow 走 REST 下载）
         try:
-            image_path = self._fetch_wechat_image(session_id)
+            image_path = data.get("media_local_path") or self._fetch_wechat_image(session_id)
             if image_path:
                 caption = caption_image_via_ollama(image_path)
                 if caption:
@@ -511,10 +544,11 @@ class WeFlowBridge:
             self.add_text_to_buffer(talker_id, source_name, group_name,
                                     session_id, content, is_group, talker_id)
 
-    def _inject_cached_image(self, session_id, buffer_key, version):
+    def _inject_cached_image(self, data, buffer_key, version):
         """下载缓存图片 → 描述 → 注入到 buffer 条目（在缓冲计时器到期前完成）"""
         try:
-            img_path = self._fetch_wechat_image(session_id)
+            session_id = data.get("sessionId", "")
+            img_path = data.get("media_local_path") or self._fetch_wechat_image(session_id)
             caption = None
             if img_path:
                 caption = caption_image_via_ollama(img_path)

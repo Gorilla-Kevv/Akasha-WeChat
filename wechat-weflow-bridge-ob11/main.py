@@ -85,42 +85,66 @@ def _bridge_loop():
     import ctypes
     ctypes.windll.ole32.CoInitialize(None)
 
-    if not config.ACCESS_TOKEN:
-        log.error("❌ 未配置 access_token")
-        state.running = False
-        return
-
-    log.info(f"Bridge | WeFlow: {config.WE_FLOW_BASE_URL} | OB11: {config.ASTRBOT_OB_URL} | 发送: uia")
-
     bridge = WeFlowBridge(state.sender_instance)
     with state.bridge_lock:
         state.bridge_instance = bridge
 
-    try:
-        r = requests.get(f"{config.WE_FLOW_BASE_URL}/api/v1/messages?limit=1&access_token={config.ACCESS_TOKEN}", timeout=5)
-        if r.status_code == 200:
-            log.info("✅ WeFlow API 正常")
-        elif r.status_code == 401:
-            log.error("❌ Access Token 无效")
-            state.running = False
-            return
-    except requests.exceptions.ConnectionError:
-        log.error("❌ 无法连接 WeFlow")
-        state.running = False
-        return
-
-    while state.running:
-        try:
-            bridge.listen_sse()
-        except Exception as e:
-            log.error(f"SSE: {e}")
-        if not state.running:
-            break
-        log.warning("⚠️ SSE 断开，10s 后重连")
-        for _ in range(10):
+    if config.SOURCE == "ciphertalk":
+        log.info(f"Bridge | CipherTalk: {config.CIPHERTALK_MCP_URL} | OB11: {config.ASTRBOT_OB_URL} | 发送: uia")
+        while state.running:
+            try:
+                bridge.listen_ciphertalk()
+            except Exception as e:
+                log.error(f"CipherTalk: {e}")
             if not state.running:
                 break
-            time.sleep(1)
+            log.warning("⚠️ CipherTalk 中断，10s 后重试")
+            for _ in range(10):
+                if not state.running:
+                    break
+                time.sleep(1)
+    else:
+        if not config.ACCESS_TOKEN:
+            log.error("❌ 未配置 access_token")
+            state.running = False
+            return
+
+        log.info(f"Bridge | WeFlow: {config.WE_FLOW_BASE_URL} | OB11: {config.ASTRBOT_OB_URL} | 发送: uia")
+
+        # 等待 WeFlow/CipherTalk SSE 就绪（最多 30 秒，避免 CipherTalk 启动慢导致预检失败就退出）
+        weflow_ready = False
+        for attempt in range(30):
+            try:
+                r = requests.get(f"{config.WE_FLOW_BASE_URL}/api/v1/messages?limit=1&access_token={config.ACCESS_TOKEN}", timeout=3)
+                if r.status_code == 200:
+                    log.info("✅ WeFlow API 正常")
+                    weflow_ready = True
+                    break
+                elif r.status_code == 401:
+                    log.error("❌ Access Token 无效")
+                    state.running = False
+                    return
+            except requests.exceptions.ConnectionError:
+                if attempt < 29:
+                    log.info(f"⏳ WeFlow/CipherTalk 尚未就绪，等待中... ({attempt + 1}/30)")
+                    time.sleep(1)
+        if not weflow_ready:
+            log.error("❌ 无法连接 WeFlow（等待 30 秒后仍无响应）")
+            state.running = False
+            return
+
+        while state.running:
+            try:
+                bridge.listen_sse()
+            except Exception as e:
+                log.error(f"SSE: {e}")
+            if not state.running:
+                break
+            log.warning("⚠️ SSE 断开，10s 后重连")
+            for _ in range(10):
+                if not state.running:
+                    break
+                time.sleep(1)
 
     with state.bridge_lock:
         state.bridge_instance = None
@@ -150,29 +174,29 @@ if __name__ == "__main__":
 
     PID_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bridge.pid")
 
-    def pid_exists(pid):
+    def is_port_in_use(port):
+        import socket
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(1)
         try:
-            import ctypes
-            from ctypes import wintypes
-            h = ctypes.windll.kernel32.OpenProcess(0x0400, False, pid)
-            if h:
-                ctypes.windll.kernel32.CloseHandle(h)
-                return True
-            return False
-        except Exception:
+            s.connect(("127.0.0.1", port))
             return True
+        except Exception:
+            return False
+        finally:
+            s.close()
 
+    # 单实例检查：Web 面板端口被占用即桥接器已在运行（比 PID 判断可靠，避免 PID 复用 / AstrBot 同为 python 导致误判）
+    if is_port_in_use(config.WEB_PORT):
+        log.error(f"⚠️ 桥接器已在运行（端口 {config.WEB_PORT} 被占用），请先关闭旧实例")
+        sys.exit(1)
+
+    # 清理可能残留的 pid 文件
     if os.path.exists(PID_FILE):
         try:
-            with open(PID_FILE, "r") as f:
-                old_pid = int(f.read().strip())
-            if pid_exists(old_pid):
-                log.error("⚠️ bridge.pid 已存在")
-                sys.exit(1)
-            else:
-                os.remove(PID_FILE)
-        except (ValueError, OSError):
             os.remove(PID_FILE)
+        except OSError:
+            pass
 
     with open(PID_FILE, "w") as f:
         f.write(str(os.getpid()))
