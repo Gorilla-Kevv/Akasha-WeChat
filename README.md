@@ -232,7 +232,7 @@ Akasha-WeChat/
     ├── config.json               # 本地配置（已 gitignore，需自行创建）
     ├── requirements.txt          # Python 依赖
     ├── start.bat                 # Windows 快捷启动（CRLF + chcp 65001）
-    ├── LICENSE                   # MIT 许可证
+    ├── LICENSE                   # MITNC-1.1 许可证
     └── README.md                 # 快速上手
 ```
 
@@ -240,4 +240,4 @@ Akasha-WeChat/
 
 ## 许可证
 
-MIT
+[MITNC-1.1](./LICENSE)
